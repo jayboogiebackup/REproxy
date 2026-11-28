@@ -848,27 +848,23 @@ ATLANTIC_KEY = bytes.fromhex(
     "55060a042823f51a94c296894a58a0db15f3baef807155140983083fa799ef47")
 
 
+_q62_blocked_until = 0.0   # epoch seconds; set when q62 rate-limit-blocks us
+
+
 def q62_resolve(tmdb, mtype, season=None, episode=None):
     """atlantic's `q62` provider -> BluRay-grade H.264, up to 1920x1080.
 
-    This endpoint was 404 ("title not in catalog") in the 2026-10 survey and
-    answers for movies again as of 2026-11-28, so it is the best free quality we
-    have: a real ladder (360/480/720/1080) topping out around 8.3 Mbps
-    `avc1.64002a` (H.264 High) with separate AAC renditions and English + SDH
-    subtitles. moscow, by comparison, is 800p and roughly a sixth of the bitrate.
-
-    MOVIE ONLY — every TV parameter shape returns 404.
-
-    Two quirks that must be handled, both measured:
-      * the media is one big `1080p.mp4` served as ~1700 `EXT-X-BYTERANGE`
-        segments, so the CDN needs HTTP Range. It does (206 + `accept-ranges`),
-        and the relay already forwards Range and Content-Range;
-      * EVERY audio rendition is `DEFAULT=NO` (ru/uk/en), so hls.js would start
-        on Russian. The player picks the `en` track explicitly — see the
-        audio-track selection in EmbedPlayer's MANIFEST_PARSED handler.
-
-    Media host (proxy.7movie.ws) requires `Referer: https://atlantic.st/`.
+    THIS IS THE ONLY TRUE 1080p MOVIE SOURCE WE HAVE. Measured FHD_1080P
+    BluRay at ~8.3 Mbps (avc1.64002a). It is also rate-limited hard: hammering
+    it earns a 17-byte `{media: "retard"}` body instead of JSON. So the block is
+    detected explicitly and put on a 30-minute cooldown — the chain skips it
+    instantly while cooling down and retries automatically afterwards. That way
+    it reclaims the top of the chain by itself once the window resets, with no
+    wasted round trip per resolve in the meantime.
     """
+    global _q62_blocked_until
+    if time.time() < _q62_blocked_until:
+        return {"error": "q62: cooling down (%ds)" % int(_q62_blocked_until - time.time())}
     if mtype != "movie":
         return {"error": "q62: movies only"}
     try:
@@ -877,7 +873,18 @@ def q62_resolve(tmdb, mtype, season=None, episode=None):
                   params={"tmdbId": tmdb, "type": "movie"}, timeout=20)
         if r.status_code != 200:
             return {"error": "q62: %s" % r.status_code}
-        rels = (r.json() or {}).get("releases") or []
+        raw = (r.text or "").strip()
+        if not raw:
+            return {"error": "q62: empty body"}
+        # The decoy is `{media: "retard"}` — it LOOKS like JSON (starts with a
+        # brace) but is not valid JSON, so the only reliable tell is a failed
+        # parse. Anything unparseable means rate-limited: arm the cooldown.
+        try:
+            doc = json.loads(raw)
+        except Exception:
+            _q62_blocked_until = time.time() + 1800
+            return {"error": "q62: blocked (%r) - cooling down 30m" % raw[:16]}
+        rels = (doc or {}).get("releases") or []
         if not rels:
             return {"error": "q62: no releases"}
         # Highest resolution release that actually carries English audio.
@@ -1120,7 +1127,19 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
             _cache_put(_result_cache, ck, out)
             return out
 
-        # ── 2a. pal / FileSuN — atlantic's CURRENT backend. This is the steady
+        # ── 2a. q62 — the ONLY true 1080p movie source (FHD_1080P BluRay,
+        # ~8.3 Mbps avc1.64002a). It leads the movie chain again: q62_resolve
+        # self-cools for 30 minutes when it hands back the rate-limit decoy, so
+        # leading with it costs one instant dict lookup while blocked and
+        # automatically reclaims 1080p the moment the window resets.
+        q6 = q62_resolve(tmdb, mtype, season, episode) if mtype == "movie" \
+            else {"error": "q62: movies only"}
+        if q6.get("url"):
+            out = dict(q6, source="repeaks")
+            _cache_put(_result_cache, ck, out)
+            return out
+
+        # ── 2b. pal / FileSuN — atlantic's CURRENT backend. This is the steady
         # one: pal.hls.lol resolves a title to its fsonline.app embeds and
         # FileSuN hands back a plain master.m3u8. Measured 1280x720 @ 1.4 Mbps
         # (TV) and 1280x536 @ 1.1 Mbps (movies), H.264 + AAC, Chrome-playable.
@@ -1153,17 +1172,6 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
         second = _safe_resolve(tmdb, mtype, season, episode, "castle", info, require_english)
         if second.get("url"):
             out = dict(second, source="repeaks", via="castle")
-            _cache_put(_result_cache, ck, out)
-            return out
-
-        # ── 4. q62, last now. It rate-limit-BLOCKED us on 2026-11-28 and started
-        # answering with a literal `{media: "retard"}` body, so it can no longer
-        # lead the chain. Kept at the tail purely so it returns for free if the
-        # block lifts; it used to be the 1080p movie primary.
-        q6 = q62_resolve(tmdb, mtype, season, episode) if mtype == "movie" \
-            else {"error": "q62: movies only"}
-        if q6.get("url"):
-            out = dict(q6, source="repeaks")
             _cache_put(_result_cache, ck, out)
             return out
 

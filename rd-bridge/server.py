@@ -4714,6 +4714,9 @@ class Handler(BaseHTTPRequestHandler):
                 "proxy.7movie.ws": "https://atlantic.st/",
                 "img1.hscow.com": "https://hscow.com/",
                 "img1.fcxmb.com": "https://hscow.com/",
+                # atlantic's current backend: FileSuN manifests/segments on
+                # vmpx.online want the embedsun.cc origin.
+                "vmpx.online": "https://embedsun.cc/",
             }
             forced = REF_BY_HOST.get(host)
             if forced and forced != ref:

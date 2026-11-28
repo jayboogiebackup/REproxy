@@ -905,6 +905,95 @@ def q62_resolve(tmdb, mtype, season=None, episode=None):
         return {"error": "q62: %s" % str(e)[:60]}
 
 
+PAL_EMBED = "https://pal.hls.lol/fs/embed"
+PAL_REF = "https://embedsun.cc/"
+
+
+def pal_resolve(tmdb, mtype, season=None, episode=None, info=None):
+    """atlantic's CURRENT backend: pal.hls.lol/fs/embed -> FileSuN master.m3u8.
+
+    Why this exists (measured 2026-11-28): atlantic migrated off stream.hls.lol.
+    The old `moscow` endpoint still hands out `ms_` tokens, but they now decrypt
+    to InvalidTag - the AES-GCM key rotated / the scheme changed - so every
+    movie silently collapsed to castle. Their live bundle shows the new flow:
+    `https://pal.hls.lol/fs/embed?tmdbId&title&year&type[&seasonId&episodeId]`
+    returns a title record from fsonline.app plus an `embeds` list (FileSuN,
+    VOE, Doodstream). Only FileSuN yields a plain master.m3u8; the others are
+    JS players. Their own bundle regexes master.m3u8 out of the embed page,
+    which is exactly what this does.
+
+    Measured output: H.264 + AAC muxed (no language tag = original audio),
+    1280x720 @ 1.4 Mbps on TV, 1280x536 @ 1.1 Mbps on movies. Chrome-playable.
+    The CDN (vmpx.online) is happy with a https://embedsun.cc/ Referer.
+    """
+    import json as _json
+    if not info or not info.get("title"):
+        return {"error": "pal: title required"}
+    try:
+        s = _sess({"Referer": "https://atlantic.bz/", "Origin": "https://atlantic.bz"})
+        p = {"tmdbId": tmdb, "title": info["title"], "year": info.get("year") or "",
+             "type": mtype}
+        if mtype == "tv":
+            p["seasonId"] = season or 1
+            p["episodeId"] = episode or 1
+        r = s.get(PAL_EMBED, params=p, timeout=25)
+        if r.status_code != 200:
+            return {"error": "pal: %s" % r.status_code}
+        try:
+            d = _json.loads(r.text)
+        except Exception:
+            return {"error": "pal: bad json"}
+        if not d.get("found"):
+            # Older catalogue often matches on the original title instead.
+            alt = (info or {}).get("originalTitle")
+            if alt and alt != info.get("title"):
+                p["title"] = alt
+                r = s.get(PAL_EMBED, params=p, timeout=25)
+                try:
+                    d = _json.loads(r.text)
+                except Exception:
+                    return {"error": "pal: bad json"}
+        if not d.get("found"):
+            return {"error": "pal: title not in catalogue"}
+        embeds = d.get("embeds") or []
+        if not embeds:
+            return {"error": "pal: no embeds"}
+        # FileSuN first: it is the only one that returns a raw HLS manifest.
+        order = sorted(embeds, key=lambda x: 0 if "filesun" in str(x.get("name", "")).lower() else 1)
+        for e in order:
+            eu = e.get("url") or ""
+            if not eu:
+                continue
+            try:
+                page = s.get(eu, timeout=25, headers={"Referer": "https://atlantic.bz/"})
+            except Exception:
+                continue
+            if page.status_code != 200 or not page.text:
+                continue
+            m = re.search(r"https://[^'\"\s\\]+master\.m3u8[^'\"\s\\]*", page.text) or \
+                re.search(r"https://[^'\"\s\\]+\.m3u8[^'\"\s\\]*", page.text)
+            if not m:
+                continue
+            url = m.group(0).replace("\\/", "/")
+            v = s.get(url, timeout=20, headers={"Referer": PAL_REF})
+            if v.status_code != 200 or "#EXTM3U" not in v.text[:128]:
+                continue
+            ws = [int(w) for w in re.findall(r"RESOLUTION=(\d+)x\d+", v.text)]
+            best_w, best_h = (max(ws) if ws else 0), 0
+            hs = [int(h) for h in re.findall(r"RESOLUTION=\d+x(\d+)", v.text)]
+            best_h = max(hs) if hs else 0
+            for tier in (2160, 1440, 1080, 720, 480):
+                if best_w and best_w >= int(tier * 16 / 9 * 0.94):
+                    best_h = tier
+                    break
+            return {"url": url, "source": "filesun", "via": "filesun",
+                    "height": best_h, "width": best_w, "audio": "eng",
+                    "needs_remux": False, "embed": e.get("name")}
+        return {"error": "pal: no playable embed (%d tried)" % len(order)}
+    except Exception as e:
+        return {"error": "pal: %s" % str(e)[:60]}
+
+
 def atlantic_resolve(tmdb, mtype, season=None, episode=None):
     """atlantic.st -> stream.hls.lol/moscow HLS.
 
@@ -1031,16 +1120,23 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
             _cache_put(_result_cache, ck, out)
             return out
 
-        # ── 2a. q62 (atlantic's BluRay provider, movies only): 1920x1080 H.264
-        # High at ~8.3 Mbps with separate AAC renditions. Best free picture we
-        # have, so it goes first for movies. It was dead in the 2026-10 survey
-        # and came back before 2026-11-28.
-        q6 = q62_resolve(tmdb, mtype, season, episode) if mtype == "movie" \
-            else {"error": "q62: movies only"}
-        if q6.get("url"):
-            out = dict(q6, source="repeaks")
+        # ── 2a. pal / FileSuN — atlantic's CURRENT backend. This is the steady
+        # one: pal.hls.lol resolves a title to its fsonline.app embeds and
+        # FileSuN hands back a plain master.m3u8. Measured 1280x720 @ 1.4 Mbps
+        # (TV) and 1280x536 @ 1.1 Mbps (movies), H.264 + AAC, Chrome-playable.
+        pa = pal_resolve(tmdb, mtype, season, episode, info)
+        # Refuse a sub-480p rung: FileSuN carries some titles only at 720x304,
+        # and serving that when castle has 720p would be a self-inflicted
+        # downgrade. Anything below 480 falls through to the next provider —
+        # but it is KEPT as a last-resort tail (pa_low) so a title that only
+        # exists at 304p still plays instead of dead-ending.
+        pa_low = pa if pa.get("url") else None
+        if pa.get("url") and int(pa.get("height") or 0) >= 480:
+            out = dict(pa, source="repeaks")
             _cache_put(_result_cache, ck, out)
             return out
+        if pa.get("url"):
+            pa = {"error": "pal: only %sp" % pa.get("height")}
 
         # ── 2b. atlantic (stream.hls.lol/moscow): H.264, 1920x800 on movies and
         # 1280x720 on TV. Relayed because the CDN needs an atlantic.st Referer.
@@ -1060,7 +1156,18 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
             _cache_put(_result_cache, ck, out)
             return out
 
-        # ── 4. vixsrc LAST and only if it really plays (see _playable): its
+        # ── 4. q62, last now. It rate-limit-BLOCKED us on 2026-11-28 and started
+        # answering with a literal `{media: "retard"}` body, so it can no longer
+        # lead the chain. Kept at the tail purely so it returns for free if the
+        # block lifts; it used to be the 1080p movie primary.
+        q6 = q62_resolve(tmdb, mtype, season, episode) if mtype == "movie" \
+            else {"error": "q62: movies only"}
+        if q6.get("url"):
+            out = dict(q6, source="repeaks")
+            _cache_put(_result_cache, ck, out)
+            return out
+
+        # ── 5. vixsrc LAST and only if it really plays (see _playable): its
         # /playlist endpoint answers 403 to every UA as of 2026-11-28 while the
         # HTML pages still render, so an unverified hit here is what silently
         # starved the whole chain and pushed every title to repokapone.
@@ -1076,7 +1183,12 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
         # it returned "One Piece Film: Red" — a different production entirely.
         # anikoto is an anime catalogue; a non-anime title must never be resolved
         # against it, even as a last resort.
-        reasons = [r["error"] for r in (vd, q6, at, second, first) if r.get("error")]
+        reasons = [r["error"] for r in (vd, pa, at, second, q6, first) if r.get("error")]
+        # Last resort: a low-res FileSuN rung beats showing "can't be played".
+        if pa_low and pa_low.get("url"):
+            out = dict(pa_low, source="repeaks", lowRes=True)
+            _cache_put(_result_cache, ck, out)
+            return out
         return {"error": "; ".join(reasons)[:180] or "repeaks: no stream",
                 "rejected": (second.get("rejected") or first.get("rejected") or [])}
 

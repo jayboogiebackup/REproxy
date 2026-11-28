@@ -933,8 +933,21 @@ def atlantic_resolve(tmdb, mtype, season=None, episode=None):
         if v.status_code != 200 or "#EXTM3U" not in v.text[:64]:
             return {"error": "atlantic: master %s" % v.status_code}
         hs = [int(h) for h in re.findall(r"RESOLUTION=\d+x(\d+)", v.text)]
+        # Quality tier from WIDTH, not height. These ladders are letterboxed:
+        # Dune 2's top rung is 1920x802, i.e. full 1080p at 2.39:1, but reporting
+        # height alone labelled it "802p" — the API told the player low-res and
+        # the player displayed low-res for a 4.5 Mbps HD stream. A 1920-wide
+        # rung is 1080p-class whatever its height is.
+        ws = [int(w) for w in re.findall(r"RESOLUTION=(\d+)x\d+", v.text)]
+        best_w = max(ws) if ws else 0
+        best_h = max(hs) if hs else 0
+        for tier in (2160, 1440, 1080, 720, 480):
+            if best_w >= int(tier * 16 / 9 * 0.94):   # 0.94 tolerates 1.85:1 crops
+                best_h = tier
+                break
         return {"url": url, "source": "atlantic", "via": "atlantic",
-                "height": max(hs) if hs else 0, "audio": "eng", "needs_remux": False}
+                "height": best_h, "width": best_w, "audio": "eng",
+                "needs_remux": False}
     except Exception as e:
         return {"error": "atlantic: %s" % str(e)[:60]}
 

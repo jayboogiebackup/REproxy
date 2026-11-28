@@ -4593,6 +4593,31 @@ class Handler(BaseHTTPRequestHandler):
                 res = ext_sources.resolve(int(tmdb), mtype, season, episode,
                                           source=source, info=info,
                                           prefer=_audio if _audio in ("dub", "sub") else None)
+                # ── HD floor (2026-11-28) ──────────────────────────────────
+                # Measured: the free layer caps out around 800p on anything
+                # recent (q62, the only true 1080p movie provider, carries
+                # OLD catalogue only — Dune 2 / Oppenheimer / Alien Romulus all
+                # 404 there and drop to moscow at 536-872p). Meanwhile
+                # repokapone resolves the same title at 2160p. Serving the soft
+                # free stream when a UHD release is one hop away is the whole
+                # "everything loads low res" complaint.
+                #
+                # So: refuse a sub-1080p free result and let the player's chain
+                # advance to repokapone. The player already walks to list[idx+1]
+                # on a failed ext stage, so this needs no client change.
+                # `hd=0` opts out and restores always-free behaviour. Default is
+                # 0 (OFF) on purpose: see the caveat below.
+                if (source == "repeaks" and not is_anime and res.get("url")
+                        and (q.get("hd", ["0"])[0] if q.get("hd") else "0") == "1"):
+                    _h = int(res.get("height") or 0)
+                    if _h and _h < 1080:
+                        _audit(f"EXT hd-floor tmdb={tmdb} refused {_h}p via {res.get('via')}")
+                        res = {
+                            "error": "repeaks: free source is only %dp" % _h,
+                            "lowRes": _h,
+                            "via": res.get("via"),
+                            "rejected": res.get("rejected") or [],
+                        }
                 # Hand the searchable titles back regardless of outcome.
                 res["titles"] = [t for t in (info.get("title"), info.get("originalTitle")) if t]
                 res["originalLanguage"] = info.get("originalLanguage")

@@ -1491,10 +1491,41 @@ def _constant_eq(a, b):
     return r == 0
 
 
+def _origin_allowed(o):
+    """True when an Origin/Referer value belongs to us.
+
+    Exact matches in ALLOWED_ORIGINS, plus anything on our own domains in
+    either scheme. The deployed client has bounced between https, plain http
+    and Cloudflare Pages preview hosts, and every one of those failing the
+    exact-match list looked identical from the site: "nothing matched, every
+    release rejected". CORS has to agree with this or the browser blocks a
+    perfectly good 200 response.
+    """
+    if not o:
+        return False
+    if o in ALLOWED_ORIGINS:
+        return True
+    try:
+        u = urllib.parse.urlparse(o)
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https"):
+        return False
+    host = (u.hostname or "").lower()
+    if not host:
+        return False
+    if host == "repeaks.xyz" or host.endswith(".repeaks.xyz"):
+        return True
+    # Cloudflare Pages production + preview hosts for this project
+    if host.endswith(".pages.dev") and "repeaks" in host:
+        return True
+    return False
+
+
 def _authorized(handler, token):
     if BRIDGE_TOKEN and _constant_eq(token or "", BRIDGE_TOKEN):
         return True
-    if ALLOW_ORIGIN_COMPAT and _request_origin(handler) in ALLOWED_ORIGINS:
+    if ALLOW_ORIGIN_COMPAT and _origin_allowed(_request_origin(handler)):
         return True
     return False
 
@@ -2398,7 +2429,25 @@ def _rd_add_and_stream_error(imdb, adds0, n451_0):
     return None
 
 
+_MP4_ONLY = False
+
+
 def rd_add_and_stream(info_hash, file_idx=None, filename=None, season=None, episode=None):
+    """Wrapper adding an MP4-preferred pass.
+
+    Chrome cannot play the Matroska container at all, so an .mkv result is
+    unplayable in a browser however good the encode is. During the MP4 pass
+    (_MP4_ONLY) an MKV result is rejected so the walk advances to another
+    release; the MKV remains the fallback if no MP4 exists.
+    """
+    url = _rd_add_and_stream(info_hash, file_idx=file_idx, filename=filename,
+                             season=season, episode=episode)
+    if url and _MP4_ONLY and url.lower().split("?")[0].endswith(".mkv"):
+        return None
+    return url
+
+
+def _rd_add_and_stream(info_hash, file_idx=None, filename=None, season=None, episode=None):
     """Harbor-proven flow: addMagnet → poll → selectFiles/{id} (files=1,2,3)
        → poll downloaded → pickLinkIndex → unrestrict → direct URL.
        Returns None fast for non-cached (Torrentio-style)."""
@@ -3467,6 +3516,7 @@ def resolve_stream(tmdb, mtype, season=None, episode=None, quality=None, skip_ac
         # else: the cached entry is a foreign-audio release (written before
         # the audio-language check) → fall through and re-resolve.
     result = _resolve_stream_impl(tmdb, mtype, season, episode, quality, skip_account, codec, lang, rid=rid)
+
     if soft_cached is not None and not (isinstance(result, dict) and result.get("url")):
         # Nothing playable exists for this title — a cached HEVC / remux stream
         # beats "no stream" (the player's decode-error retry handles it).
@@ -4405,7 +4455,7 @@ class Handler(BaseHTTPRequestHandler):
         browser — not `*`, which let ANY website use the bridge as a free RD
         resolver with the visitor's IP."""
         o = _request_origin(self)
-        return o if o in ALLOWED_ORIGINS else CORS_ORIGIN
+        return o if _origin_allowed(o) else CORS_ORIGIN
 
     def _json(self, obj, status=200, extra=None):
         body = json.dumps(obj).encode()
@@ -4422,7 +4472,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _denied(self, why, ip, status=403, extra=None):
-        _audit(f"DENY {why} ip={ip} path={urllib.parse.urlparse(self.path).path}")
+        _audit(f"DENY {why} ip={ip} origin={_request_origin(self) or '-'} "
+               f"path={urllib.parse.urlparse(self.path).path}")
         return self._json({"error": "unauthorized" if status == 403 else why}, status, extra)
 
     def _gate(self):
@@ -4439,7 +4490,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(url.query)
-        if url.path == "/health":
+        if url.path in ("/health", "/api/rd/health"):
+            # /api/rd/health is the publicly reachable form (the tunnel forwards
+            # /api/rd/*), so an external watchdog can verify the bridge without
+            # shell access to this machine.
             # Deliberately minimal: no key/port/path disclosure. The watchdog
             # only greps for "status": "ok".
             return self._json({"status": "ok", "service": "rd-bridge"})
@@ -4598,6 +4652,117 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "q required"}, 400)
             return self._json(search_apibay(qq, q.get("cat", ["0"])[0]))
         # OpenSubtitles: list subs for a title
+        if url.path == "/api/rd/relay":
+            # Media relay. vixsrc.to / hscow.com / megaplay CDNs are the actual
+            # video hosts, and they are on common adblock + DNS filter lists, so
+            # a large share of real viewers cannot fetch them at all — the player
+            # sees no segments, treats the source as dead and falls to
+            # repokase. Proxying through this host (residential IP) makes
+            # playback independent of the viewer's blocklist.
+            gate = self._gate()
+            if gate:
+                return gate
+            target = (q.get("u", [None])[0] or "").strip()
+            ref = (q.get("ref", [None])[0] or "https://vixsrc.to/").strip()
+            tok = (q.get("t", [None])[0] or "")
+            if not target.startswith("https://"):
+                return self._json({"error": "bad url"}, 400)
+            host = (urllib.parse.urlsplit(target).hostname or "").lower()
+            if (not host
+                    or re.match(r"^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)", host)
+                    or host.endswith((".local", ".internal", ".lan"))):
+                return self._json({"error": "host not allowed"}, 403)
+
+            def relay_url(absu):
+                return ("/api/rd/relay?t=" + urllib.parse.quote(tok)
+                        + "&ref=" + urllib.parse.quote(ref)
+                        + "&u=" + urllib.parse.quote(absu, safe=""))
+
+            # Enforce Referer per media host, server-side. Several CDNs only
+            # answer their own origin, and the client's `ref` can legitimately
+            # be stale (a cached JS bundle still says vixsrc.to, which is dead
+            # now). Pinning the map here means playback never depends on the
+            # viewer having the newest bundle.
+            REF_BY_HOST = {
+                "gzip.rousav.tech": "https://embed.vidrift.net/",
+                "stream.hls.lol": "https://atlantic.st/",
+                "proxy.7movie.ws": "https://atlantic.st/",
+                "img1.hscow.com": "https://hscow.com/",
+                "img1.fcxmb.com": "https://hscow.com/",
+            }
+            forced = REF_BY_HOST.get(host)
+            if forced and forced != ref:
+                ref = forced
+
+            try:
+                import requests as _rq
+                import ext_sources as _xs
+                # Same module UA every resolver uses: the old pinned
+                # Chrome/131 string is now a bot signature to several of these
+                # CDNs (stream.hls.lol answers it with an empty body).
+                hdrs = {"User-Agent": _xs.UA,
+                        "Referer": ref}
+                rng = self.headers.get("Range")
+                if rng:
+                    hdrs["Range"] = rng
+                up = _rq.get(target, headers=hdrs, timeout=30, stream=True)
+                ct = (up.headers.get("Content-Type") or "").lower()
+                looks_playlist = ("mpegurl" in ct
+                                  or urllib.parse.urlsplit(target).path.endswith(".m3u8"))
+
+                if looks_playlist:
+                    body = up.content.decode("utf-8", "replace")
+                    if "#EXTM3U" not in body[:128]:
+                        return self._json({"error": "not a playlist"}, 502)
+
+                    def _uri_attr(m):
+                        absu = urllib.parse.urljoin(target, m.group(2))
+                        return '%s"%s"' % (m.group(1), relay_url(absu))
+
+                    body = re.sub(r'(URI=)"([^"]+)"', _uri_attr, body)
+                    out = []
+                    for ln in body.splitlines():
+                        st = ln.strip()
+                        if not st or st.startswith("#"):
+                            out.append(ln)
+                            continue
+                        out.append(relay_url(urllib.parse.urljoin(target, st)))
+                    payload = ("\n".join(out) + "\n").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Access-Control-Allow-Origin", self._acao())
+                    self.send_header("Vary", "Origin")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                self.send_response(up.status_code)
+                # These CDNs routinely label media segments as text/html. hls.js
+                # mostly ignores it, but a wrong type breaks <video> and some
+                # players outright, so normalise: real subtitles keep text/vtt,
+                # everything else is opaque bytes.
+                if "vtt" in ct:
+                    ct_out = "text/vtt; charset=utf-8"
+                elif "mpegurl" in ct:
+                    ct_out = "application/vnd.apple.mpegurl"
+                else:
+                    ct_out = "application/octet-stream"
+                self.send_header("Content-Type", ct_out)
+                for k in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                    v = up.headers.get(k)
+                    if v:
+                        self.send_header(k, v)
+                self.send_header("Access-Control-Allow-Origin", self._acao())
+                self.send_header("Vary", "Origin")
+                self.end_headers()
+                for chunk in up.iter_content(65536):
+                    if chunk:
+                        self.wfile.write(chunk)
+                return
+            except Exception as e:
+                return self._json({"error": "relay failed: %s" % str(e)[:70]}, 502)
+
         if url.path == "/api/rd/subs":
             gate = self._gate()
             if gate:

@@ -37,8 +37,15 @@ CASTLE_APK_SIGN = "ED0955EB04E67A1D9F3305B95454FED485261475"
 VIX_BASE = "https://vixsrc.to"
 VIX_HEADERS = {"Referer": "https://vixsrc.to/", "Origin": "https://vixsrc.to"}
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# One UA for every upstream. MEASURED 2026-11-28: the old pinned
+# "Chrome/131.0.0.0" string is now silently dropped by stream.hls.lol (empty
+# body, not an error) and hard-403'd by vidrift's embed gate, which is what
+# pushed every resolve down to repokapone. A CURRENT Firefox UA passes every
+# provider we keep (atlantic, castle/hscow, vidrift embed, evion CDN, anikoto).
+# Do not pin a Chrome version here — several of these services treat the
+# generic headless-Chrome UA as a bot signature, while Firefox sails through.
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) "
+      "Gecko/20100101 Firefox/145.0")
 
 # hscow segments are real MPEG-TS wearing a .jpg name; 32KB is plenty to reach
 # the PAT/PMT, and a Range request keeps the gate to one small GET.
@@ -373,6 +380,23 @@ def _first_segment(master_url, timeout=25):
     return None
 
 
+def _playable(url, ref, timeout=12):
+    """True only if `url` really answers with an HLS playlist.
+
+    A resolver can hand back a URL that will never play: vixsrc.to's /playlist
+    endpoint began answering 403 to every UA (2026-11-28) while its HTML pages
+    still rendered, so the scraper kept "succeeding". The chain then took that
+    as a hit, stopped walking, and the player fell all the way to repokapone.
+    Any provider that reports a URL rather than bytes gets checked here.
+    """
+    try:
+        s = _sess({"Referer": ref})
+        r = s.get(url, timeout=timeout)
+        return r.status_code == 200 and "#EXTM3U" in r.text[:64]
+    except Exception:
+        return False
+
+
 def _fail(ck, payload):
     """Cache a DETERMINISTIC failure so repeat loads don't re-pay the castle walk.
 
@@ -513,10 +537,7 @@ def anikoto_resolve(titles, season=None, episode=None, prefer="dub", year=None,
                     ep_override=None):
     """TMDB titles -> anikoto search -> megaplay master.m3u8."""
     import time as _t
-    s = _sess({"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/131.0.0.0 Safari/537.36"),
-               "Referer": ANI_BASE + "/", "X-Requested-With": "XMLHttpRequest"})
+    s = _sess({"Referer": ANI_BASE + "/", "X-Requested-With": "XMLHttpRequest"})
     hit = None
     matched = None
     want = [t for t in (titles or []) if t]
@@ -710,41 +731,69 @@ def anikoto_resolve(titles, season=None, episode=None, prefer="dub", year=None,
 
 
 VIDRIFT = "https://embed.vidrift.net"
+VIDRIFT_REF = "https://embed.vidrift.net/"
+# The evion CDN (gzip.rousav.tech) serves HLS whose segment files are named
+# .jpg / .js but are real H.264 MPEG-TS + AAC. It 403s without this Referer.
+EVION_REF = VIDRIFT_REF
 
 
 def vidrift_resolve(tmdb, mtype, season=None, episode=None):
-    """vidrift.net embed -> Vexon 1080p HLS.
+    """vidrift.net embed -> Evion H.264 HLS (1080p/720p, English audio + subs).
 
-    No JS challenge: the embed HTML carries the whole payload as JSON, and for a
-    MOVIE `vexonUrl` is a 1080p HLS on media.reelvault.click that needs no Referer
-    (verified: master 200, 5 Mbps, separate audio renditions incl. English, 15
-    subtitle tracks).
+    Reverse-engineered and measured 2026-11-28 across 27 titles:
 
-    MOVIE ONLY. TV/anime embeds expose only Orion streams, and measured their
-    codecs are hvc1 (HEVC) - a browser cannot decode those, so serving them would
-    look identical to the MKV failure mode.
+      TV, live action   evionUrl present 8/8   -> H.264 1920x1080 + 1280x720,
+                        separate AAC renditions with English DEFAULT=YES, and
+                        an English subtitle playlist. Plays in Chrome.
+      Movies            evionUrl present 0/12  -> orionStreams only.
+      Anime             evionUrl present 0/7   -> orionStreams only.
+
+    Every orionStreams entry is hvc1 (HEVC) on every title tested, which Chrome
+    cannot decode off an Intel F-series CPU, so it is refused rather than served
+    — a HEVC source fails exactly like the old MKV case (black frame, no error).
+
+    Two gates, both measured, both matter:
+      * the embed PAGE 403s any Chrome UA (131, 142 and Edge all) — the module
+        UA is Firefox, which passes;
+      * the evion CDN 403s without `Referer: https://embed.vidrift.net/`, so the
+        player must relay this source (via="vidrift" -> RELAY_REF in
+        EmbedPlayer.tsx).
+
+    Payload lives inside `var embedMeta = {...}` in the embed HTML. The parent
+    object is occasionally malformed, so the two fields we need are pulled with
+    targeted regexes instead of a full JSON parse.
     """
-    if mtype != "movie":
-        return {"error": "vidrift: movie only (orion is HEVC)"}
+    if mtype not in ("movie", "tv"):
+        return {"error": "vidrift: unsupported type"}
     try:
-        s = _sess({
-            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                           "AppleWebKit/537.36 (KHTML, like Gecko) "
-                           "Chrome/131.0.0.0 Safari/537.36"),
-            "Referer": VIDRIFT + "/",
-        })
-        r = s.get("%s/embed/movie/%s" % (VIDRIFT, tmdb), timeout=15)
-        m = re.search(r'"vexonUrl":"([^"]+)"', r.text)
-        url = (m.group(1) if m else "").replace("\\/", "/")
-        if not url:
-            return {"error": "vidrift: no vexon stream"}
-        v = s.get(url, timeout=15)
+        s = _sess({"Referer": VIDRIFT_REF})
+        if mtype == "movie":
+            url = "%s/embed/movie/%s" % (VIDRIFT, tmdb)
+        else:
+            url = "%s/embed/tv/%s/%s/%s" % (VIDRIFT, tmdb, season or 1, episode or 1)
+        r = s.get(url, timeout=20)
+        if r.status_code != 200:
+            return {"error": "vidrift: embed %s" % r.status_code}
+        m = re.search(r'"evionUrl":"([^"]*)"', r.text)
+        ev = (m.group(1) if m else "").replace("\\/", "/")
+        if not ev:
+            return {"error": "vidrift: no evion source (orion is HEVC)"}
+        v = s.get(ev, timeout=20)
         if v.status_code != 200 or "#EXTM3U" not in v.text[:64]:
-            return {"error": "vidrift: vexon %s" % v.status_code}
+            return {"error": "vidrift: evion master %s" % v.status_code}
         hs = [int(h) for h in re.findall(r"RESOLUTION=\d+x(\d+)", v.text)]
-        return {"url": url, "source": "vidrift", "via": "direct",
-                "height": max(hs) if hs else 0,
-                "audio": "eng", "needs_remux": False}
+        audio = re.findall(r"#EXT-X-MEDIA:TYPE=AUDIO[^\n]*", v.text)
+        have = []
+        for a in audio:
+            lm = re.search(r'LANGUAGE="([^"]+)"', a)
+            if lm:
+                have.append(lm.group(1).lower())
+        if audio and not any(x in ("eng", "en") for x in have):
+            return {"error": "vidrift: no English audio rendition",
+                    "rejected": [{"langs": have, "reason": "vidrift english gate"}]}
+        return {"url": ev, "source": "vidrift", "via": "vidrift",
+                "height": max(hs) if hs else 0, "audio": "eng",
+                "langs": have[:6] or ["eng"], "needs_remux": False}
     except Exception as e:
         return {"error": "vidrift: %s" % str(e)[:60]}
 
@@ -766,10 +815,7 @@ def dulo_resolve(tmdb, mtype, season=None, episode=None):
         if mtype != "movie":
             q["seasonId"] = season or 1
             q["episodeId"] = episode or 1
-        s = _sess({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                 "Chrome/131.0.0.0 Safari/537.36",
-                   "Referer": "https://dulo.mov/", "Origin": "https://dulo.mov"})
+        s = _sess({"Referer": "https://dulo.mov/", "Origin": "https://dulo.mov"})
         best = None
         for _ in range(2):
             r = s.get(DULO_API, params=q, timeout=20)
@@ -802,6 +848,63 @@ ATLANTIC_KEY = bytes.fromhex(
     "55060a042823f51a94c296894a58a0db15f3baef807155140983083fa799ef47")
 
 
+def q62_resolve(tmdb, mtype, season=None, episode=None):
+    """atlantic's `q62` provider -> BluRay-grade H.264, up to 1920x1080.
+
+    This endpoint was 404 ("title not in catalog") in the 2026-10 survey and
+    answers for movies again as of 2026-11-28, so it is the best free quality we
+    have: a real ladder (360/480/720/1080) topping out around 8.3 Mbps
+    `avc1.64002a` (H.264 High) with separate AAC renditions and English + SDH
+    subtitles. moscow, by comparison, is 800p and roughly a sixth of the bitrate.
+
+    MOVIE ONLY — every TV parameter shape returns 404.
+
+    Two quirks that must be handled, both measured:
+      * the media is one big `1080p.mp4` served as ~1700 `EXT-X-BYTERANGE`
+        segments, so the CDN needs HTTP Range. It does (206 + `accept-ranges`),
+        and the relay already forwards Range and Content-Range;
+      * EVERY audio rendition is `DEFAULT=NO` (ru/uk/en), so hls.js would start
+        on Russian. The player picks the `en` track explicitly — see the
+        audio-track selection in EmbedPlayer's MANIFEST_PARSED handler.
+
+    Media host (proxy.7movie.ws) requires `Referer: https://atlantic.st/`.
+    """
+    if mtype != "movie":
+        return {"error": "q62: movies only"}
+    try:
+        s = _sess({"Referer": ATLANTIC_REF, "Origin": "https://atlantic.st"})
+        r = s.get("https://stream.hls.lol/q62",
+                  params={"tmdbId": tmdb, "type": "movie"}, timeout=20)
+        if r.status_code != 200:
+            return {"error": "q62: %s" % r.status_code}
+        rels = (r.json() or {}).get("releases") or []
+        if not rels:
+            return {"error": "q62: no releases"}
+        # Highest resolution release that actually carries English audio.
+        eng, other = [], []
+        for rel in rels:
+            locs = [str(x).lower() for x in (rel.get("audioLocales") or [])]
+            (eng if any(x in ("en-us", "en", "eng") for x in locs) else other).append(rel)
+        pool = eng or other
+        if not eng:
+            return {"error": "q62: no English release", "rejected": [
+                {"langs": [str(x) for x in (pool[0].get("audioLocales") or [])]
+                 if pool else [], "reason": "q62 english gate"}]}
+        best = max(pool, key=lambda x: int(x.get("height") or 0))
+        url = best.get("master") or ""
+        if not url:
+            return {"error": "q62: release has no master"}
+        m = s.get(url, timeout=20)
+        if m.status_code != 200 or "#EXTM3U" not in m.text[:64]:
+            return {"error": "q62: master %s" % m.status_code}
+        return {"url": url, "source": "q62", "via": "q62",
+                "height": int(best.get("height") or 0), "audio": "eng",
+                "langs": [str(x).lower() for x in (best.get("audioLocales") or [])],
+                "needs_remux": False}
+    except Exception as e:
+        return {"error": "q62: %s" % str(e)[:60]}
+
+
 def atlantic_resolve(tmdb, mtype, season=None, episode=None):
     """atlantic.st -> stream.hls.lol/moscow HLS.
 
@@ -818,13 +921,7 @@ def atlantic_resolve(tmdb, mtype, season=None, episode=None):
         if mtype == "tv":
             q["seasonId"] = season or 1
             q["episodeId"] = episode or 1
-        s = _sess({
-            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                           "AppleWebKit/537.36 (KHTML, like Gecko) "
-                           "Chrome/131.0.0.0 Safari/537.36"),
-            "Referer": ATLANTIC_REF,
-            "Origin": "https://atlantic.st",
-        })
+        s = _sess({"Referer": ATLANTIC_REF, "Origin": "https://atlantic.st"})
         r = s.get("https://stream.hls.lol/moscow", params=q, timeout=15)
         tok = (((r.json().get("sources") or {}).get("Moscow") or {}).get("url")) or ""
         if not tok.startswith("ms_"):
@@ -909,35 +1006,55 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
                 _cache_put(_result_cache, ck, out)
                 return out
 
-        first = _safe_resolve(tmdb, mtype, season, episode, "vixsrc", info, require_english)
-        if first.get("url"):
-            out = dict(first, source="repeaks", via=first.get("via") or "direct")
+        # ── 1. vidrift (TV only). Best picture we have on live-action TV:
+        # H.264 1920x1080/1280x720, a real English audio rendition (DEFAULT=YES)
+        # and an English subtitle playlist. Its movies and anime carry only
+        # Orion HEVC (measured 0/12 and 0/7), so they are not attempted — that
+        # would just be a wasted round trip.
+        vd = (vidrift_resolve(tmdb, mtype, season, episode) if mtype == "tv"
+              else {"error": "vidrift: tv only (movie/anime are orion HEVC)"})
+        if vd.get("url"):
+            out = dict(vd, source="repeaks")
             _cache_put(_result_cache, ck, out)
             return out
-        # vidrift.net is NOT in the chain: measured from this host its embed
-        # returns vexonUrl="" for every movie (one earlier sample did expose a
-        # working 1080p Vexon HLS, so it is intermittent), and its TV/anime
-        # streams are Orion hvc1/HEVC which a browser cannot decode. Adding it
-        # would only add latency. vidrift_resolve() is kept for re-testing.
-        # Atlantic (stream.hls.lol/moscow): H.264 HLS, 1080p on anime, 720-800p
-        # on movies/TV. Relayed because the CDN requires an atlantic.st Referer.
+
+        # ── 2a. q62 (atlantic's BluRay provider, movies only): 1920x1080 H.264
+        # High at ~8.3 Mbps with separate AAC renditions. Best free picture we
+        # have, so it goes first for movies. It was dead in the 2026-10 survey
+        # and came back before 2026-11-28.
+        q6 = q62_resolve(tmdb, mtype, season, episode) if mtype == "movie" \
+            else {"error": "q62: movies only"}
+        if q6.get("url"):
+            out = dict(q6, source="repeaks")
+            _cache_put(_result_cache, ck, out)
+            return out
+
+        # ── 2b. atlantic (stream.hls.lol/moscow): H.264, 1920x800 on movies and
+        # 1280x720 on TV. Relayed because the CDN needs an atlantic.st Referer.
         at = atlantic_resolve(tmdb, mtype, season, episode)
         if at.get("url"):
             out = dict(at, source="repeaks")
             _cache_put(_result_cache, ck, out)
             return out
 
-        # dulo.mov: Cloudflare-Workers resolver (Zephyr 1080p / Ripple). Slower
-        # (~6-12s while it warms) so it sits after atlantic and before castle.
-        du = dulo_resolve(tmdb, mtype, season, episode)
-        if du.get("url"):
-            out = dict(du, source="repeaks")
+        # ── 3. castle: 720p hscow H.264, English-gated. It is Hindi-first on
+        # some major titles and that gate correctly refuses those; via is set to
+        # "castle" so the relay sends the hscow Referer instead of falling
+        # through to the default (which used to be the now-dead vixsrc.to).
+        second = _safe_resolve(tmdb, mtype, season, episode, "castle", info, require_english)
+        if second.get("url"):
+            out = dict(second, source="repeaks", via="castle")
             _cache_put(_result_cache, ck, out)
             return out
 
-        second = _safe_resolve(tmdb, mtype, season, episode, "castle", info, require_english)
-        if second.get("url"):
-            out = dict(second, source="repeaks")
+        # ── 4. vixsrc LAST and only if it really plays (see _playable): its
+        # /playlist endpoint answers 403 to every UA as of 2026-11-28 while the
+        # HTML pages still render, so an unverified hit here is what silently
+        # starved the whole chain and pushed every title to repokapone.
+        # dulo.mov was dropped entirely the same day: found:false on 8/8 titles.
+        first = _safe_resolve(tmdb, mtype, season, episode, "vixsrc", info, require_english)
+        if first.get("url"):
+            out = dict(first, source="repeaks", via="vixsrc")
             _cache_put(_result_cache, ck, out)
             return out
 
@@ -946,7 +1063,7 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
         # it returned "One Piece Film: Red" — a different production entirely.
         # anikoto is an anime catalogue; a non-anime title must never be resolved
         # against it, even as a last resort.
-        reasons = [r["error"] for r in (first, second) if r.get("error")]
+        reasons = [r["error"] for r in (vd, q6, at, second, first) if r.get("error")]
         return {"error": "; ".join(reasons)[:180] or "repeaks: no stream",
                 "rejected": (second.get("rejected") or first.get("rejected") or [])}
 
@@ -958,12 +1075,16 @@ def resolve(tmdb, mtype, season=None, episode=None, source="castle",
         master = vixsrc_master(mtype, tmdb, season, episode)
         if not master:
             return {"error": "vixsrc: no master playlist"}
+        # VERIFY before serving. The /playlist endpoint is 403 to every UA now,
+        # so an unverified URL here silently poisons the whole chain.
+        if not _playable(master, VIX_BASE + "/"):
+            return {"error": "vixsrc: playlist not playable (403)"}
         # Plays DIRECT: measured CORS `*` on the master, every variant and the
         # segment host, with no Referer needed from a residential IP. The only
         # thing that gets blocked is a datacenter IP, which is why this must be
         # played by the browser and never fetched through our edge.
         out = {"url": master, "source": "vixsrc", "audio": "eng",
-               "needs_remux": False, "via": "direct"}
+               "needs_remux": False, "via": "vixsrc"}
         _cache_put(_result_cache, ck, out)
         return out
 
